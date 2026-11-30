@@ -155,7 +155,7 @@ $fn$;
 
 CREATE TABLE mc_q (seq int, label text, q text);
 INSERT INTO mc_q VALUES
- ( 1, 'value/all-but-bare',   $$SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int, c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw FROM ora_t WHERE id = 7$$),
+ ( 1, 'value/all-types',   $$SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int, c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw FROM ora_t WHERE id = 7$$),
 
  (10, 'filter/oradate',         $$SELECT count(*) FROM ora_t WHERE c_date  >= DATE '2024-06-01'$$),
  (11, 'filter/oratimestamp',    $$SELECT count(*) FROM ora_t WHERE c_ts    >= TIMESTAMP '2024-06-01 00:00:00'$$),
@@ -225,24 +225,10 @@ GROUP BY engine ORDER BY engine;
 
 SET duckdb.force_execution = true;
 
--- value/all-but-bare
+-- value/all-types
 --
--- KNOWN CRASH - c_num_bare deliberately excluded:
--- projecting a typmod-less number through DuckDB segfaults the backend:
---
---     SET duckdb.force_execution = true;
---     SELECT c_num_bare FROM ora_t;      -- signal 11
---
--- The trigger is exactly the type_modifier == -1 branch of
--- pgduckdb_types.cpp: it returns DOUBLE + NumericAsDouble
--- (ExtraTypeInfoType::INVALID_TYPE_INFO) and then SetAlias("ivory:number").
--- The DECIMAL branches (number(10,2)/number(38,2)/number(10)) are all fine.
--- Filters and arithmetic do not crash - they fall back to Postgres at bind
--- time due to the alias mismatch, so DuckDB never reads the column.
---
--- The crash takes down the whole cluster and the suite cannot continue in the
--- same run, so the column is excluded here; its filter/arithmetic checks remain
-SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int,
+-- Exercise projection of NUMBER without a precision alongside the other types.
+SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int,
        c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw
 FROM ora_t WHERE id = 7;
 
@@ -351,9 +337,8 @@ SELECT count(*) FROM (SELECT date_trunc('month', c_ts) m, count(*) FROM ora_t GR
 --    direction: GetPostgresDuckDBType restoring oradate/number via ivory aliases.
 -- ---------------------------------------------------------------------------
 
--- c_num_bare excluded here too (see the crash note above)
 CREATE TABLE ora_rt AS
-SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int,
+SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int,
        c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw
 FROM ora_t;
 

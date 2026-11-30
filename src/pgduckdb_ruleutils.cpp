@@ -100,7 +100,7 @@ pgduckdb_is_fake_type(Oid type_oid) {
 	return false;
 }
 
-bool
+static bool
 pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	if (pgduckdb_is_unresolved_type(type_oid)) {
 		return true;
@@ -115,6 +115,10 @@ pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	}
 
 	if (pgduckdb::DuckdbMapOid() == type_oid) {
+		return true;
+	}
+
+	if (pgduckdb::DuckdbVariantOid() == type_oid) {
 		return true;
 	}
 

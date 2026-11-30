@@ -11,7 +11,7 @@ cd "${SCRIPT_PATH}/../test/regression/sql" || exit 1
 
 for f in *.sql;
 do
-    if ! grep "${f%.*}" "${SCRIPT_PATH}"/../test/regression/schedule >/dev/null 2>&1;
+    if ! grep -F "${f%.*}" "${SCRIPT_PATH}"/../test/regression/schedule "${SCRIPT_PATH}"/../test/regression/schedule_ivorysql >/dev/null 2>&1;
     then
         FAILED=1;
         echo "File '$f' was not declared in the schedule";

@@ -29,8 +29,11 @@ private:
 	void InitUnsafe(const char *table_scan_query, bool count_tuples_only);
 	void InitRunWithParallelScan(PlannedStmt *, bool);
 	void CleanupUnsafe();
+	void FinishCleanupUnsafe();
+	void CleanupAfterErrorUnsafe();
 
 	TupleTableSlot *GetNextTupleUnsafe();
+	TupleTableSlot *InitTupleSlotUnsafe();
 	MinimalTuple GetNextWorkerTuple();
 	int ParallelWorkerNumber(Cardinality cardinality);
 	bool CanTableScanRunInParallel(Plan *plan);

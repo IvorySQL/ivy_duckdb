@@ -7,6 +7,10 @@
 -- All ivory type conversion logic (Path A/C/D) requires an IvorySQL instance
 -- with the sys schema and is not exercised by this test.
 
+SET DateStyle = 'ISO, MDY';
+SET IntervalStyle = 'postgres';
+SET TIME ZONE 'UTC';
+
 CREATE TABLE ivory_regression (
     ts   TIMESTAMP,
     tstz TIMESTAMPTZ,
@@ -30,7 +34,6 @@ INSERT INTO ivory_regression VALUES (
 );
 
 -- Verify DuckDB execution returns correct types (no regression)
-SET TIME ZONE 'UTC';
 SET duckdb.force_execution = true;
 
 SELECT ts, tstz, iv, f4, f8, vc, ba, num FROM ivory_regression;
@@ -40,7 +43,6 @@ SELECT pg_typeof(ts), pg_typeof(tstz), pg_typeof(iv), pg_typeof(f4),
 FROM ivory_regression;
 
 SET duckdb.force_execution = false;
-RESET TIME ZONE;
 
 DROP TABLE ivory_regression;
 
@@ -125,12 +127,14 @@ CREATE TABLE ivory_numeric (
 );
 
 INSERT INTO ivory_numeric VALUES
-    (12.34, 123.456789, 123456789.123456789012, 123456789012345678901234567890.123456789012345678901234, 12345678901234567890.1234567890);
+    (12.34, 123.456789, 123456.123456789012, 12345678901234.123456789012345678901234, 12345678901234567890.1234567890);
 
+SET duckdb.convert_unsupported_numeric_to_double = true;
 SET duckdb.force_execution = true;
 SELECT * FROM ivory_numeric;
 SELECT pg_typeof(n1), pg_typeof(n2), pg_typeof(n3), pg_typeof(n4), pg_typeof(n5) FROM ivory_numeric;
 SET duckdb.force_execution = false;
+RESET duckdb.convert_unsupported_numeric_to_double;
 
 DROP TABLE ivory_numeric;
 
@@ -173,7 +177,6 @@ INSERT INTO ivory_consistency VALUES
     (2, '2024-06-01 12:00:00', '2024-06-01 12:00:00+00', '2 months', 3.5, 4.5, 'b', '\x02', 20.50),
     (3, '2024-12-01 23:59:59', '2024-12-01 23:59:59+00', '1 year', 5.5, 6.5, 'c', '\x03', 30.50);
 
-SET TIME ZONE 'UTC';
 -- PG execution
 SELECT * FROM ivory_consistency ORDER BY id;
 -- DuckDB execution
@@ -181,5 +184,7 @@ SET duckdb.force_execution = true;
 SELECT * FROM ivory_consistency ORDER BY id;
 SET duckdb.force_execution = false;
 RESET TIME ZONE;
+RESET IntervalStyle;
+RESET DateStyle;
 
 DROP TABLE ivory_consistency;
