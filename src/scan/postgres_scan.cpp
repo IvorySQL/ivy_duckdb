@@ -290,6 +290,11 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 		if (value.type().id() == duckdb::LogicalTypeId::DOUBLE) {
 			return "'" + value.ToString() + "'::pg_catalog.float8";
 		}
+		// In Oracle mode an unqualified timestamptz can use the NLS input format.
+		// DuckDB emits an ISO literal, so send it to the built-in PostgreSQL type.
+		if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ) {
+			return "'" + AliasFreeValue(value).ToString() + "'::pg_catalog.timestamptz";
+		}
 		return AliasFreeValue(value).ToSQLString();
 	}
 

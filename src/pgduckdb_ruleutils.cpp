@@ -15,6 +15,7 @@ extern "C" {
 #include "catalog/pg_class.h"
 #include "catalog/heap.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
 #include "nodes/nodeFuncs.h"
@@ -373,6 +374,37 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
 		return -1;
 	}
 	return original_showtype;
+}
+
+char *
+pgduckdb_const_output(Const *constval) {
+	// IvorySQL's NLS output can separate the numeric UTC offset from the time.
+	// The ordinary PostgreSQL output uses the ISO DateStyle set by our deparser.
+	if (constval->consttype == pgduckdb::IvoryOratimestamptzOid()) {
+		return DatumGetCString(DirectFunctionCall1(timestamptz_out, constval->constvalue));
+	}
+
+	Oid typoutput;
+	bool typisvarlena;
+	getTypeOutputInfo(constval->consttype, &typoutput, &typisvarlena);
+	return OidOutputFunctionCall(typoutput, constval->constvalue);
+}
+
+const char *
+pgduckdb_format_type(Oid type_oid, int32 typmod) {
+	if (type_oid == TIMESTAMPOID && typmod < 0) {
+		return "timestamp";
+	}
+	if (type_oid == NUMERICOID) {
+		uint8_t precision, scale;
+		if (pgduckdb::TryGetPostgresDecimalProperties(typmod, precision, scale)) {
+			return psprintf("decimal(%d,%d)", precision, scale);
+		}
+		// Keep the original spelling for unsupported casts. In particular, leave
+		// IvorySQL's pg_catalog.numeric qualified so DuckDB does not treat it
+		// as DECIMAL(18,3) and silently round an unconstrained NUMERIC.
+	}
+	return format_type_with_typemod(type_oid, typmod);
 }
 
 bool

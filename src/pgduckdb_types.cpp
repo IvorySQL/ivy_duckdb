@@ -99,6 +99,17 @@ IvoryAliasedType(duckdb::LogicalTypeId id, const char *typname) {
 	return type.WithAlias(std::string(IVORY_ALIAS_PREFIX) + typname);
 }
 
+static duckdb::LogicalType
+IvoryRawType(int32 length = -1) {
+	auto type = IvoryAliasedType(duckdb::LogicalTypeId::BLOB, "raw");
+	if (length < 1) {
+		return type;
+	}
+	auto extension_info = duckdb::make_uniq<duckdb::ExtensionTypeInfo>();
+	extension_info->modifiers.emplace_back(duckdb::Value::INTEGER(length));
+	return type.WithExtensionInfo(std::move(extension_info));
+}
+
 /*
  * Oracle NUMBER with a precision/scale: DECIMAL carrying the precision and
  * scale as type modifiers, so that ToString() renders "ivory_number(p,s)" and
@@ -1442,8 +1453,33 @@ numeric_typmod_scale(int32 typmod) {
 	return (((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024;
 }
 
+bool
+TryGetPostgresDecimalProperties(int32_t typmod, uint8_t &precision, uint8_t &scale) {
+	if (typmod < VARHDRSZ) {
+		return false;
+	}
+	auto width = numeric_typmod_precision(typmod);
+	auto fractional_digits = numeric_typmod_scale(typmod);
+	if (width < 1 || width > duckdb::Decimal::MAX_WIDTH_DECIMAL ||
+	    fractional_digits < 0 || fractional_digits > width) {
+		return false;
+	}
+	precision = static_cast<uint8_t>(width);
+	scale = static_cast<uint8_t>(fractional_digits);
+	return true;
+}
+
 static duckdb::LogicalType
 ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
+	// Both Oracle RAW types are domains over bytea. Keep their identity
+	// before the generic domain conversion reduces them to BYTEAOID.
+	if (attribute->atttypid == pgduckdb::IvoryRawOid()) {
+		return IvoryRawType(attribute->atttypmod - VARHDRSZ);
+	}
+	if (attribute->atttypid == pgduckdb::IvoryLongRawOid()) {
+		return IvoryAliasedType(duckdb::LogicalTypeId::BLOB, "long_raw");
+	}
+
 	int32 type_modifier = attribute->atttypmod;
 	Oid typoid = pg::GetBaseTypeAndTypmod(attribute->atttypid, &type_modifier);
 	switch (typoid) {
@@ -1591,13 +1627,11 @@ ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
 			if (typoid == pgduckdb::IvoryDsintervalOid())
 				return make_ivory(duckdb::LogicalTypeId::INTERVAL, "dsinterval");
 			if (typoid == pgduckdb::IvoryNumberOid()) {
-				auto precision = numeric_typmod_precision(type_modifier);
-				auto scale = numeric_typmod_scale(type_modifier);
-				if (type_modifier == -1 || precision < 1 || precision > 38 ||
-				    scale < 0 || scale > 38 || scale > precision) {
+				uint8_t precision, scale;
+				if (!TryGetPostgresDecimalProperties(type_modifier, precision, scale)) {
 					return IvoryNumberDoubleType();
 				}
-				return IvoryNumberDecimalType(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale));
+				return IvoryNumberDecimalType(precision, scale);
 			}
 			if (typoid == pgduckdb::IvoryBinaryFloatOid())
 				return make_ivory(duckdb::LogicalTypeId::FLOAT, "binary_float");
@@ -1611,10 +1645,6 @@ ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
 				return make_ivory(duckdb::LogicalTypeId::VARCHAR, "oracharchar");
 			if (typoid == pgduckdb::IvoryOracharbyteOid())
 				return make_ivory(duckdb::LogicalTypeId::VARCHAR, "oracharbyte");
-			if (typoid == pgduckdb::IvoryRawOid())
-				return make_ivory(duckdb::LogicalTypeId::BLOB, "raw");
-			if (typoid == pgduckdb::IvoryLongRawOid())
-				return make_ivory(duckdb::LogicalTypeId::BLOB, "long_raw");
 			if (typoid == pgduckdb::IvoryXmltypeOid())
 				return make_ivory(duckdb::LogicalTypeId::VARCHAR, "xmltype");
 		}
@@ -1854,8 +1884,7 @@ IvoryAliasCastBind(duckdb::BindCastInput &input, const duckdb::LogicalType &sour
  * Rebuild an ivory_number type from the modifiers found in its SQL text:
  * "ivory_number(p,s)" -> the DECIMAL form, bare "ivory_number" -> the DOUBLE
  * form. Needed because DuckDB resolves a type name back to a type through the
- * catalog, and NUMBER is the only Oracle type here whose mapping depends on
- * its typmod.
+ * catalog.
  */
 static duckdb::LogicalType
 IvoryNumberBind(duckdb::BindLogicalTypeInput &input) {
@@ -1873,6 +1902,23 @@ IvoryNumberBind(duckdb::BindLogicalTypeInput &input) {
 		return IvoryNumberDoubleType();
 	}
 	return IvoryNumberDecimalType(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale));
+}
+
+static duckdb::LogicalType
+IvoryRawBind(duckdb::BindLogicalTypeInput &input) {
+	if (input.modifiers.empty()) {
+		return IvoryRawType();
+	}
+	if (input.modifiers.size() == 1 && input.modifiers[0].GetType().IsIntegral()) {
+		auto length = input.modifiers[0].GetValue().DefaultTryCastAs(duckdb::LogicalType::INTEGER);
+		if (length && !length->IsNull()) {
+			auto n = length->GetValue<int32_t>();
+			if (n > 0 && n <= PG_INT32_MAX - VARHDRSZ) {
+				return IvoryRawType(n);
+			}
+		}
+	}
+	throw duckdb::BinderException("ivory_raw expects a positive length");
 }
 
 /*
@@ -1907,7 +1953,6 @@ RegisterIvoryTypes(duckdb::DatabaseInstance &db) {
 	    {"oracharchar", duckdb::LogicalTypeId::VARCHAR},
 	    {"oracharbyte", duckdb::LogicalTypeId::VARCHAR},
 	    {"xmltype", duckdb::LogicalTypeId::VARCHAR},
-	    {"raw", duckdb::LogicalTypeId::BLOB},
 	    {"long_raw", duckdb::LogicalTypeId::BLOB},
 	};
 
@@ -1920,6 +1965,7 @@ RegisterIvoryTypes(duckdb::DatabaseInstance &db) {
 	// turns those back into the matching DECIMAL (or the DOUBLE form when the
 	// column has no typmod).
 	loader.RegisterType(std::string(IVORY_ALIAS_PREFIX) + "number", IvoryNumberDoubleType(), IvoryNumberBind);
+	loader.RegisterType(std::string(IVORY_ALIAS_PREFIX) + "raw", IvoryRawType(), IvoryRawBind);
 }
 
 void
@@ -2172,6 +2218,13 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 int32
 GetPostgresDuckDBTypemod(const duckdb::LogicalType &type) {
 	switch (type.id()) {
+	case duckdb::LogicalTypeId::BLOB: {
+		auto info = type.GetExtensionInfo();
+		if (GetIvoryTypeName(type) == "raw" && info && !info->modifiers.empty()) {
+			return info->modifiers.front().value.GetValue<int32_t>() + VARHDRSZ;
+		}
+		return -1;
+	}
 	case duckdb::LogicalTypeId::DECIMAL: {
 		uint8_t width, scale;
 		type.GetDecimalProperties(width, scale);
