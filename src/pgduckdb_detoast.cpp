@@ -10,7 +10,7 @@ extern "C" {
 #include "varatt.h"
 #endif
 
-#ifdef USE_LZ4
+#if defined(USE_LZ4) && !defined(PGDUCKDB_BUNDLED_LZ4)
 #include <lz4.h>
 #endif
 
@@ -21,6 +21,12 @@ extern "C" {
 #include "common/pg_lzcompress.h"
 #include "utils/expandeddatum.h"
 }
+
+#if defined(USE_LZ4) && defined(PGDUCKDB_BUNDLED_LZ4)
+// The lz4 that DuckDB bundles, so that static builds do not depend on the system liblz4
+#include "lz4.hpp"
+using duckdb_lz4::LZ4_decompress_safe;
+#endif
 
 #include "pgduckdb/pgduckdb_process_lock.hpp"
 #include "pgduckdb/pgduckdb_detoast.hpp"
@@ -34,7 +40,7 @@ extern "C" {
 
 namespace pgduckdb {
 
-struct varlena *
+static struct varlena *
 PglzDecompressDatum(const struct varlena *value) {
 	struct varlena *result = (struct varlena *)duckdb_malloc(VARDATA_COMPRESSED_GET_EXTSIZE(value) + VARHDRSZ);
 
@@ -49,7 +55,7 @@ PglzDecompressDatum(const struct varlena *value) {
 	return result;
 }
 
-struct varlena *
+static struct varlena *
 Lz4DecompresDatum(const struct varlena *value) {
 #ifndef USE_LZ4
 	(void)value; /* keep compiler quiet */
@@ -84,7 +90,7 @@ ToastDecompressDatum(struct varlena *attr) {
 	}
 }
 
-bool
+static bool
 table_relation_fetch_toast_slice(const struct varatt_external &toast_pointer, int32 attrsize, struct varlena *result) {
 	Relation toast_rel = try_table_open(toast_pointer.va_toastrelid, AccessShareLock);
 

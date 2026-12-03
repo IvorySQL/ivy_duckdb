@@ -2,9 +2,12 @@
 #include "pgduckdb/pgduckdb_process_lock.hpp"
 #include "pgduckdb/pgduckdb_utils.hpp"
 #include "pgduckdb/pgduckdb_guc.hpp"
+#include "pgduckdb/pgduckdb_hooks.hpp"
+#include "pgduckdb/utility/signal_guard.hpp"
 
 extern "C" {
 #include "postgres.h"
+#include "access/htup_details.h"
 #include "miscadmin.h"
 #include "access/xact.h"
 #include "commands/explain.h"
@@ -22,6 +25,10 @@ extern "C" {
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/wait_event.h"
+#include "storage/latch.h"
+#if PG_VERSION_NUM >= 190000
+#include "storage/waiteventset.h"
+#endif
 }
 
 #include "pgduckdb/vendor/pg_list.hpp"
@@ -39,6 +46,8 @@ PostgresTableReader::PostgresTableReader()
 void
 PostgresTableReader::Init(const char *table_scan_query, bool count_tuples_only) {
 	std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
+	// Setting up a parallel scan creates DSM segments, which saves and restores the signal mask
+	ThreadSignalUnblockGuard signal_mask_guard;
 	PostgresScopedStackReset scoped_stack_reset;
 	PostgresMemberGuard(PostgresTableReader::InitUnsafe, table_scan_query, count_tuples_only);
 }
@@ -63,7 +72,7 @@ PostgresTableReader::InitUnsafe(const char *table_scan_query, bool count_tuples_
 
 	char persistence = get_rel_persistence(rte->relid);
 
-	PlannedStmt *planned_stmt = standard_planner(query, table_scan_query, 0, nullptr);
+	PlannedStmt *planned_stmt = PlanPostgresQuery(query, table_scan_query, 0, nullptr);
 
 	table_scan_query_desc = CreateQueryDesc(planned_stmt, table_scan_query, GetActiveSnapshot(), InvalidSnapshot,
 	                                        None_Receiver, nullptr, nullptr, 0);
@@ -145,8 +154,20 @@ PostgresTableReader::InitRunWithParallelScan(PlannedStmt *planned_stmt, bool cou
 TupleTableSlot *
 PostgresTableReader::InitTupleSlot() {
 	D_ASSERT(!cleaned_up);
-	return PostgresFunctionGuard(ExecInitExtraTupleSlot, table_scan_query_desc->estate,
-	                             table_scan_planstate->ps_ResultTupleDesc, &TTSOpsMinimalTuple);
+	return PostgresMemberGuard(PostgresTableReader::InitTupleSlotUnsafe);
+}
+
+/*
+ * The slots are deformed by DuckDB threads without holding the GlobalProcessLock. Deforming a tuple caches the
+ * attribute offsets in the tuple descriptor of the slot, so every slot gets its own copy of the descriptor.
+ */
+TupleTableSlot *
+PostgresTableReader::InitTupleSlotUnsafe() {
+	EState *estate = table_scan_query_desc->estate;
+	MemoryContext old_context = MemoryContextSwitchTo(estate->es_query_cxt);
+	TupleDesc tuple_desc = CreateTupleDescCopy(table_scan_planstate->ps_ResultTupleDesc);
+	MemoryContextSwitchTo(old_context);
+	return ExecInitExtraTupleSlot(estate, tuple_desc, &TTSOpsMinimalTuple);
 }
 
 PostgresTableReader::~PostgresTableReader() {
@@ -154,28 +175,83 @@ PostgresTableReader::~PostgresTableReader() {
 		return;
 	}
 	std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
-	Cleanup();
+	// An exception escaping a destructor terminates the process. Cleanup can raise a Postgres error, e.g. when the
+	// scan is torn down after a cancelled query and a postgres_fdw connection is still busy with the aborted fetch.
+	// Whatever is left behind is released by the transaction abort that follows the failed query. That query
+	// reports its own error, and a failed query can fail the cleanup of each of its scans, so only log this.
+	try {
+		Cleanup();
+	} catch (std::exception &ex) {
+		pd_log(LOG, "(PGDuckDB/~PostgresTableReader) Failed to clean up Postgres scan: %s",
+		       duckdb::ErrorData(ex).RawMessage().c_str());
+	}
 }
 
 void
 PostgresTableReader::Cleanup() {
 	D_ASSERT(!cleaned_up);
 	cleaned_up = true;
+	ThreadSignalUnblockGuard signal_mask_guard;
 	PostgresScopedStackReset scoped_stack_reset;
-	PostgresMemberGuard(PostgresTableReader::CleanupUnsafe);
+	try {
+		PostgresMemberGuard(PostgresTableReader::CleanupUnsafe);
+	} catch (...) {
+		// Postgres would abort the transaction now, but the query can still succeed, e.g. when the error comes from a
+		// parallel worker after DuckDB got all rows it needs for a LIMIT. So finish the cleanup like an aborted
+		// transaction does. This also releases our parallel context, which Postgres otherwise keeps in its list of
+		// active contexts: processing its messages would raise "lost connection to parallel worker" again and again
+		// and make the cleanup of every other scan fail too.
+		try {
+			PostgresMemberGuard(PostgresTableReader::CleanupAfterErrorUnsafe);
+		} catch (std::exception &ex) {
+			pd_log(LOG, "(PGDuckDB/Cleanup) Failed to finish the cleanup of a Postgres scan: %s",
+			       duckdb::ErrorData(ex).RawMessage().c_str());
+		}
+		throw;
+	}
 }
 
+/*
+ * Every cleanup step clears its member before it starts, so that a step that
+ * failed is not retried after the error. Whatever it left behind is released
+ * by the transaction abort.
+ */
 void
 PostgresTableReader::CleanupUnsafe() {
 	if (table_scan_planstate) {
-		ExecEndNode(table_scan_planstate);
+		PlanState *planstate = table_scan_planstate;
 		table_scan_planstate = nullptr;
+		ExecEndNode(planstate);
 	}
 
 	if (parallel_executor_info != NULL) {
+		// ExecParallelFinish waits until our workers report that they are done, and only reads their messages when
+		// ParallelMessagePending is set. That flag can be consumed without our messages being read: a Postgres error
+		// raised while processing the messages of another scan's workers, or a cancel error raised before them,
+		// stops processing early. Postgres would then abort the transaction, but we catch such errors and continue
+		// with the other scans. Without the flag the wait would never end, so make sure our messages are read.
+		ParallelMessagePending = true;
+		InterruptPending = true;
 		ExecParallelFinish(parallel_executor_info);
-		ExecParallelCleanup(parallel_executor_info);
+	}
+
+	FinishCleanupUnsafe();
+}
+
+/*
+ * The part of the cleanup that does not wait for the parallel workers to finish.
+ */
+void
+PostgresTableReader::FinishCleanupUnsafe() {
+	if (parallel_executor_info != NULL) {
+		ParallelExecutorInfo *pei = parallel_executor_info;
 		parallel_executor_info = nullptr;
+		// If this fails, our parallel context can still be active, so we have to stay in parallel mode
+		bool exit_parallel_mode = entered_parallel_mode;
+		entered_parallel_mode = false;
+		// Terminates the workers if they are still running
+		ExecParallelCleanup(pei);
+		entered_parallel_mode = exit_parallel_mode;
 	}
 
 	if (parallel_worker_readers) {
@@ -184,16 +260,25 @@ PostgresTableReader::CleanupUnsafe() {
 	}
 
 	if (table_scan_query_desc) {
-		ExecutorFinish(table_scan_query_desc);
-		ExecutorEnd(table_scan_query_desc);
-		FreeQueryDesc(table_scan_query_desc);
+		QueryDesc *query_desc = table_scan_query_desc;
 		table_scan_query_desc = nullptr;
+		ExecutorFinish(query_desc);
+		ExecutorEnd(query_desc);
+		FreeQueryDesc(query_desc);
 	}
 
 	if (entered_parallel_mode) {
-		ExitParallelMode();
 		entered_parallel_mode = false;
+		ExitParallelMode();
 	}
+}
+
+void
+PostgresTableReader::CleanupAfterErrorUnsafe() {
+	// Do not process interrupts: pending parallel messages would raise the same errors again
+	HOLD_INTERRUPTS();
+	FinishCleanupUnsafe();
+	RESUME_INTERRUPTS();
 }
 
 /*
@@ -234,9 +319,12 @@ PostgresTableReader::CanTableScanRunInParallel(Plan *plan) {
 		}
 		return true;
 	}
-	/* This is special case for COUNT(*) */
+	/*
+	 * This is special case for COUNT(*). Other extensions can plan the scan
+	 * below it differently, e.g. Citus uses its own node for distributed tables.
+	 */
 	case T_Agg:
-		return true;
+		return CanTableScanRunInParallel(outerPlan(plan));
 	default:
 		return false;
 	}
@@ -280,6 +368,9 @@ PostgresTableReader::MarkPlanParallelAware(Plan *plan) {
  */
 TupleTableSlot *
 PostgresTableReader::GetNextTuple() {
+	// Must be outside of the guarded function: a Postgres error longjmps out of it without running destructors, which
+	// would leave the stack base pointing to the stack of this (possibly DuckDB) thread.
+	PostgresScopedStackReset scoped_stack_reset;
 	return PostgresMemberGuard(PostgresTableReader::GetNextTupleUnsafe);
 }
 
@@ -293,7 +384,6 @@ PostgresTableReader::GetNextTupleUnsafe() {
 		}
 	}
 
-	PostgresScopedStackReset scoped_stack_reset;
 	table_scan_query_desc->estate->es_query_dsa = parallel_executor_info ? parallel_executor_info->area : NULL;
 	TupleTableSlot *thread_scan_slot = ExecProcNode(table_scan_planstate);
 	table_scan_query_desc->estate->es_query_dsa = NULL;
@@ -313,8 +403,8 @@ bool
 PostgresTableReader::GetNextMinimalWorkerTuple(std::vector<uint8_t> &minimal_tuple_buffer) {
 	MinimalTuple worker_minmal_tuple = GetNextWorkerTuple();
 	if (HeapTupleIsValid(worker_minmal_tuple)) {
-		// deep copy worker_minmal_tuple to destination buffer
-		Size tuple_size = worker_minmal_tuple->t_len + MINIMAL_TUPLE_DATA_OFFSET;
+		// deep copy worker_minmal_tuple to destination buffer, a queue message is exactly t_len bytes long
+		Size tuple_size = worker_minmal_tuple->t_len;
 		minimal_tuple_buffer.resize(tuple_size);
 		memcpy(minimal_tuple_buffer.data(), worker_minmal_tuple, tuple_size);
 		return true;

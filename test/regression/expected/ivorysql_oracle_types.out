@@ -13,9 +13,8 @@
 -- ivorysql_ora, pg_duckdb. pg_regress --temp-instance cannot be used: its initdb
 -- produces a native-PG-mode cluster.
 --
--- Target version: IvorySQL V1 (1.22 / pg14). Section 0 prints the Oracle types
--- this instance provides, so a version switch diffs at the top instead of
--- scattering baffling failures through the rest of the run.
+-- Section 0 records the Oracle types provided by the target server.
+-- The regression runner selects an expected output by IvorySQL major version.
 --
 --
 -- CHARACTERIZATION SUITE: expected/ records current actual behaviour, including
@@ -184,7 +183,7 @@ END
 $fn$;
 CREATE TABLE mc_q (seq int, label text, q text);
 INSERT INTO mc_q VALUES
- ( 1, 'value/all-but-bare',   $$SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int, c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw FROM ora_t WHERE id = 7$$),
+ ( 1, 'value/all-types',   $$SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int, c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw FROM ora_t WHERE id = 7$$),
  (10, 'filter/oradate',         $$SELECT count(*) FROM ora_t WHERE c_date  >= DATE '2024-06-01'$$),
  (11, 'filter/oratimestamp',    $$SELECT count(*) FROM ora_t WHERE c_ts    >= TIMESTAMP '2024-06-01 00:00:00'$$),
  (12, 'filter/oratimestamptz',  $$SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-06-01 00:00:00 +00:00'$$),
@@ -235,9 +234,9 @@ INSERT INTO mc_q VALUES
 -- One table: which checks ran on DuckDB, and the native baseline values
 SELECT label, mc_engine(q) AS engine, mc_native(q) AS native
 FROM mc_q ORDER BY seq;
-         label          |  engine  |                                                                                                            native                                                                                                             
-------------------------+----------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- value/all-but-bare     | duckdb   | (7,2024-01-08,"2024-01-08 00:00:00.000000","2024-01-08 00:00:00.000000 +00:00","2024-01-08 00:00:00.000000",+00-07,"+00 00:00:07.000000",1007.25,1007,7.5,7.25,row_7,row_7,"r7        ","r7        ","\\x0007","\\x00000007")
+         label          |  engine  |                                                                                                              native                                                                                                               
+------------------------+----------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ value/all-types        | duckdb   | (7,2024-01-08,"2024-01-08 00:00:00.000000","2024-01-08 00:00:00.000000 +00:00","2024-01-08 00:00:00.000000",+00-07,"+00 00:00:07.000000",1007.25,7.5,1007,7.5,7.25,row_7,row_7,"r7        ","r7        ","\\x0007","\\x00000007")
  filter/oradate         | duckdb   | (49)
  filter/oratimestamp    | duckdb   | (49)
  filter/oratimestamptz  | duckdb   | (49)
@@ -258,17 +257,17 @@ FROM mc_q ORDER BY seq;
  filter/IN list         | duckdb   | (2)
  filter/BETWEEN date    | duckdb   | (93)
  filter/IS NULL         | duckdb   | (0)
- arith/number(10,2) *   | postgres | (142165.00)
- arith/number bare *    | postgres | (40400.00)
- arith/number(10) *     | postgres | (660300.00)
- arith/number /         | postgres | (31450.00)
- arith/binary_float     | postgres | (15000.00)
- arith/binary_double    | postgres | (14925.00)
+ arith/number(10,2) *   | duckdb   | (142165.00)
+ arith/number bare *    | duckdb   | (40400.00)
+ arith/number(10) *     | duckdb   | (660300.00)
+ arith/number /         | duckdb   | (31450.00)
+ arith/binary_float     | duckdb   | (15000.00)
+ arith/binary_double    | duckdb   | (14925.00)
  arith/date + n         | postgres | (200)
  arith/date - date      | postgres | (200)
- arith/ts + dsinterval  | postgres | (200)
- arith/mixed num        | postgres | (230100.00)
- like/oravarcharbyte    | postgres | (111)
+ arith/ts + dsinterval  | duckdb   | (200)
+ arith/mixed num        | duckdb   | (230100.00)
+ like/oravarcharbyte    | duckdb   | (111)
  like/oravarcharchar    | duckdb   | (111)
  like/oracharbyte       | duckdb   | (200)
  like/oracharchar       | duckdb   | (200)
@@ -276,7 +275,7 @@ FROM mc_q ORDER BY seq;
  like/upper()           | duckdb   | (111)
  like/substr()          | duckdb   | (200)
  like/concat            | duckdb   | (111)
- agg/count+sum+avg      | postgres | ("200 220150.00 1100.7500")
+ agg/count+sum+avg      | duckdb   | ("200 220150.00 1100.7500")
  agg/min+max date       | duckdb   | ("2024-01-02 2024-07-19")
  agg/group by char      | duckdb   | ("r0:22,r1:23,r2:23,r3:22,r4:22,r5:22,r6:22,r7:22,r8:22")
  agg/group by date      | duckdb   | (200)
@@ -293,8 +292,8 @@ FROM (SELECT mc_engine(q) AS engine FROM mc_q) s
 GROUP BY engine ORDER BY engine;
   engine  | checks 
 ----------+--------
- duckdb   |     33
- postgres |     15
+ duckdb   |     43
+ postgres |      5
 (2 rows)
 
 -- ---------------------------------------------------------------------------
@@ -303,49 +302,60 @@ GROUP BY engine ORDER BY engine;
 --      output against the native column above. An ERROR is a hard failure.
 -- ---------------------------------------------------------------------------
 SET duckdb.force_execution = true;
--- value/all-but-bare
+-- value/all-types
 --
--- KNOWN CRASH - c_num_bare deliberately excluded:
--- projecting a typmod-less number through DuckDB segfaults the backend:
---
---     SET duckdb.force_execution = true;
---     SELECT c_num_bare FROM ora_t;      -- signal 11
---
--- The trigger is exactly the type_modifier == -1 branch of
--- pgduckdb_types.cpp: it returns DOUBLE + NumericAsDouble
--- (ExtraTypeInfoType::INVALID_TYPE_INFO) and then SetAlias("ivory:number").
--- The DECIMAL branches (number(10,2)/number(38,2)/number(10)) are all fine.
--- Filters and arithmetic do not crash - they fall back to Postgres at bind
--- time due to the alias mismatch, so DuckDB never reads the column.
---
--- The crash takes down the whole cluster and the suite cannot continue in the
--- same run, so the column is excluded here; its filter/arithmetic checks remain
-SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int,
+-- Exercise projection of NUMBER without a precision alongside the other types.
+SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int,
        c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw
 FROM ora_t WHERE id = 7;
- id |   c_date   |            c_ts            |              c_tstz               |          c_tsltz           |    c_ymint    |            c_dsint            |  c_num  | c_num_int | c_bfloat | c_bdouble | c_vc_char | c_vc_byte | c_ch_char | c_ch_byte | c_raw  | c_longraw  
-----+------------+----------------------------+-----------------------------------+----------------------------+---------------+-------------------------------+---------+-----------+----------+-----------+-----------+-----------+-----------+-----------+--------+------------
- 7  | 2024-01-08 | 2024-01-08 00:00:00.000000 | 2024-01-08 00:00:00.000000 +00:00 | 2024-01-08 00:00:00.000000 | +000000000-07 | +000000000 00:00:07.000000000 | 1007.25 | 1007      | 7.5      | 7.25      | row_7     | row_7     | r7        | r7        | \x0007 | \x00000007
+ id |   c_date   |            c_ts            |              c_tstz               |          c_tsltz           |    c_ymint    |            c_dsint            |  c_num  | c_num_bare | c_num_int | c_bfloat | c_bdouble | c_vc_char | c_vc_byte | c_ch_char | c_ch_byte | c_raw  | c_longraw  
+----+------------+----------------------------+-----------------------------------+----------------------------+---------------+-------------------------------+---------+------------+-----------+----------+-----------+-----------+-----------+-----------+-----------+--------+------------
+ 7  | 2024-01-08 | 2024-01-08 00:00:00.000000 | 2024-01-08 00:00:00.000000 +00:00 | 2024-01-08 00:00:00.000000 | +000000000-07 | +000000000 00:00:07.000000000 | 1007.25 | 7.5        | 1007      | 7.5      | 7.25      | row_7     | row_7     | r7        | r7        | \x0007 | \x00000007
 (1 row)
 
 -- filter/oradate
 SELECT count(*) FROM ora_t WHERE c_date  >= DATE '2024-06-01';
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Executor Error: (PGDuckDB/Init) syntax error at or near ":"
+ count 
+-------
+    49
+(1 row)
+
 -- filter/oratimestamp
 SELECT count(*) FROM ora_t WHERE c_ts    >= TIMESTAMP '2024-06-01 00:00:00';
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Unimplemented type for cast (TIMESTAMP -> ivory:oratimestamp)
+ count 
+-------
+    49
+(1 row)
 
-LINE 1: ....public.ora_t WHERE (c_ts >= '2024-06-01 00:00:00.000000'::timestamp)
-                                                                    ^
 -- filter/oratimestamptz
 SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-06-01 00:00:00 +00:00';
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: invalid timestamp field format: "2024-06-01 00:00:00.000000 +00:00", expected format is (YYYY-MM-DD HH:MM:SS[.US][±HH[:MM[:SS]]| ZONE])
+ count 
+-------
+    49
+(1 row)
 
-LINE 1: ....ora_t WHERE (c_tstz >= '2024-06-01 00:00:00.000000 +00:00'::timestamptz)
-                                                                      ^
+-- The same instant must give the same result with either sign or a custom NLS format.
+SET nls_timestamp_tz_format = 'DD-MON-YYYY HH24:MI:SS.FF6 TZH:TZM';
+SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-06-01 05:30:00 +05:30';
+ count 
+-------
+    49
+(1 row)
+
+SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-05-31 17:00:00 -07:00';
+ count 
+-------
+    49
+(1 row)
+
+RESET nls_timestamp_tz_format;
 -- filter/oratimestampltz
 SELECT count(*) FROM ora_t WHERE c_tsltz >= TIMESTAMP '2024-06-01 00:00:00';
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Executor Error: (PGDuckDB/Init) syntax error at or near ":"
+ count 
+-------
+    49
+(1 row)
+
 -- filter/yminterval
 SELECT count(*) FROM ora_t WHERE c_ymint >= numtoyminterval(6, 'month');
  count 
@@ -446,7 +456,11 @@ SELECT count(*) FROM ora_t WHERE c_num_int IN (1100, 1200, 1300);
 
 -- filter/BETWEEN date
 SELECT count(*) FROM ora_t WHERE c_date BETWEEN DATE '2024-03-01' AND DATE '2024-06-01';
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Executor Error: (PGDuckDB/Init) syntax error at or near ":"
+ count 
+-------
+    93
+(1 row)
+
 -- filter/IS NULL
 SELECT count(*) FROM ora_t WHERE c_date IS NULL;
  count 
@@ -582,9 +596,9 @@ SELECT count(*) FROM ora_t WHERE c_vc_byte || 'x' LIKE 'row_1%x';
 
 -- agg/count+sum+avg
 SELECT count(*)||' '||sum(c_num)||' '||round(avg(c_num),4) FROM ora_t;
-        ?column?         
--------------------------
- 200 220150.00 1100.7500
+       ?column?        
+-----------------------
+ 200 220150.00 1100.75
 (1 row)
 
 -- agg/min+max date
@@ -617,10 +631,11 @@ SELECT string_agg(id::text, ',') FROM (SELECT id FROM ora_t ORDER BY c_num DESC,
 
 -- agg/window rank
 SELECT string_agg(id::text, ',') FROM (SELECT id, rank() OVER (ORDER BY c_num DESC, id) rk FROM ora_t) s WHERE rk <= 5;
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Parser Error: syntax error at or near ":"
+     string_agg      
+---------------------
+ 200,199,198,197,196
+(1 row)
 
-LINE 1:  SELECT string_agg((id)::text, ','::text) AS string_agg FROM (SELECT ora_t.id, rank...
-                                  ^
 -- agg/distinct
 SELECT count(DISTINCT c_ch_byte) FROM ora_t;
  count 
@@ -637,19 +652,38 @@ SELECT count(*) FROM ora_t a JOIN ora_t b ON a.id = b.id WHERE a.c_num > 3000;
 
 -- agg/date_trunc
 SELECT count(*) FROM (SELECT date_trunc('month', c_ts) m, count(*) FROM ora_t GROUP BY 1) s;
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Unimplemented type for cast (ivory:oratimestamp -> TIMESTAMP) when casting from source column c_ts
+ count 
+-------
+     7
+(1 row)
 
-LINE 1: ....public.ora_t GROUP BY (date_trunc('month'::text, (ora_t.c_ts)::timestamp without time zone))) s
-                                                                         ^
+-- PostgreSQL's built-in cast targets can be schema-qualified in IvorySQL.
+SET duckdb.force_execution = false;
+SELECT mc_engine($$SELECT c_num::pg_catalog.numeric(12,5), c_ts::pg_catalog.timestamp
+                   FROM ora_t WHERE id = 7$$) AS engine;
+ engine 
+--------
+ duckdb
+(1 row)
+
+SET duckdb.force_execution = true;
+SELECT c_num::pg_catalog.numeric(12,5) AS fixed_numeric,
+       c_ts::pg_catalog.timestamp AS pg_timestamp,
+       '::pg_catalog.timestamp'::text AS literal_text
+FROM ora_t WHERE id = 7;
+ fixed_numeric |       pg_timestamp       |      literal_text      
+---------------+--------------------------+------------------------
+    1007.25000 | Mon Jan 08 00:00:00 2024 | ::pg_catalog.timestamp
+(1 row)
+
 -- ---------------------------------------------------------------------------
 -- 8. Round-trip type restoration
 --    CTAS runs on the accelerated path; the landed table's column types must
 --    match the source table column by column. This checks the DuckDB -> PG
 --    direction: GetPostgresDuckDBType restoring oradate/number via ivory aliases.
 -- ---------------------------------------------------------------------------
--- c_num_bare excluded here too (see the crash note above)
 CREATE TABLE ora_rt AS
-SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int,
+SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int,
        c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw
 FROM ora_t;
 SET duckdb.force_execution = false;
@@ -663,26 +697,27 @@ JOIN pg_attribute sa ON sa.attrelid = 'ora_t'::regclass AND sa.attname = a.attna
 JOIN pg_type src ON src.oid = sa.atttypid
 WHERE a.attrelid = 'ora_rt'::regclass AND a.attnum > 0
 ORDER BY a.attnum;
-  attname  |    src_type     |    ctas_type    |  verdict   
------------+-----------------+-----------------+------------
- id        | number          | number          | ok
- c_date    | oradate         | oradate         | ok
- c_ts      | oratimestamp    | oratimestamp    | ok
- c_tstz    | oratimestamptz  | oratimestamptz  | ok
- c_tsltz   | oratimestampltz | oratimestampltz | ok
- c_ymint   | yminterval      | yminterval      | ok
- c_dsint   | dsinterval      | dsinterval      | ok
- c_num     | number          | number          | ok
- c_num_int | number          | number          | ok
- c_bfloat  | binary_float    | binary_float    | ok
- c_bdouble | binary_double   | binary_double   | ok
- c_vc_char | oravarcharchar  | oravarcharchar  | ok
- c_vc_byte | oravarcharbyte  | oravarcharbyte  | ok
- c_ch_char | oracharchar     | oracharchar     | ok
- c_ch_byte | oracharbyte     | oracharbyte     | ok
- c_raw     | raw             | bytea           | TYPE-DRIFT
- c_longraw | long_raw        | bytea           | TYPE-DRIFT
-(17 rows)
+  attname   |    src_type     |    ctas_type    | verdict 
+------------+-----------------+-----------------+---------
+ id         | number          | number          | ok
+ c_date     | oradate         | oradate         | ok
+ c_ts       | oratimestamp    | oratimestamp    | ok
+ c_tstz     | oratimestamptz  | oratimestamptz  | ok
+ c_tsltz    | oratimestampltz | oratimestampltz | ok
+ c_ymint    | yminterval      | yminterval      | ok
+ c_dsint    | dsinterval      | dsinterval      | ok
+ c_num      | number          | number          | ok
+ c_num_bare | number          | number          | ok
+ c_num_int  | number          | number          | ok
+ c_bfloat   | binary_float    | binary_float    | ok
+ c_bdouble  | binary_double   | binary_double   | ok
+ c_vc_char  | oravarcharchar  | oravarcharchar  | ok
+ c_vc_byte  | oravarcharbyte  | oravarcharbyte  | ok
+ c_ch_char  | oracharchar     | oracharchar     | ok
+ c_ch_byte  | oracharbyte     | oracharbyte     | ok
+ c_raw      | raw             | raw             | ok
+ c_longraw  | long_raw        | long_raw        | ok
+(18 rows)
 
 -- Row count must match as well
 SELECT (SELECT count(*) FROM ora_rt) AS ctas_rows,
@@ -692,9 +727,51 @@ SELECT (SELECT count(*) FROM ora_rt) AS ctas_rows,
        200 |      200
 (1 row)
 
+-- A full sort round-trips the DuckDB type name through SQL. Verify that it
+-- keeps each RAW length, and that ordinary bytea remains bytea.
+CREATE TABLE ora_binary (id integer, r raw(16), r_short raw(3), lr long raw, b bytea);
+INSERT INTO ora_binary VALUES
+    (1, hextoraw('00ff27'), hextoraw('00ff27'), hextoraw('005cff'), decode('005cff', 'hex')),
+    (2, NULL, NULL, NULL, NULL);
+SELECT mc_engine('SELECT r, r_short, lr, b FROM ora_binary ORDER BY r') AS engine;
+ engine 
+--------
+ duckdb
+(1 row)
+
+SET duckdb.force_execution = true;
+CREATE TABLE ora_binary_rt AS SELECT * FROM ora_binary ORDER BY r;
+SET duckdb.force_execution = false;
+SELECT a.attname, a.atttypid = s.atttypid AS same_type, a.atttypmod = s.atttypmod AS same_length,
+       a.atttypmod AS typmod
+FROM pg_attribute a
+JOIN pg_attribute s ON s.attrelid = 'ora_binary'::regclass AND s.attnum = a.attnum
+WHERE a.attrelid = 'ora_binary_rt'::regclass AND a.attnum > 0
+ORDER BY a.attnum;
+ attname | same_type | same_length | typmod 
+---------+-----------+-------------+--------
+ id      | t         | t           |     -1
+ r       | t         | t           |     20
+ r_short | t         | t           |      7
+ lr      | t         | t           |     -1
+ b       | t         | t           |     -1
+(5 rows)
+
+SELECT id, coalesce(encode(r::bytea, 'hex'), '<null>') AS r,
+       coalesce(encode(r_short::bytea, 'hex'), '<null>') AS r_short,
+       coalesce(encode(lr::bytea, 'hex'), '<null>') AS lr,
+       coalesce(encode(b, 'hex'), '<null>') AS b
+FROM ora_binary_rt ORDER BY id;
+ id |   r    | r_short |   lr   |   b    
+----+--------+---------+--------+--------
+  1 | 00ff27 | 00ff27  | 005cff | 005cff
+  2 | <null> | <null>  | <null> | <null>
+(2 rows)
+
 -- ---------------------------------------------------------------------------
 -- Cleanup
 -- ---------------------------------------------------------------------------
+DROP TABLE ora_binary_rt, ora_binary;
 DROP TABLE ora_rt;
 DROP TABLE mc_q;
 DROP TABLE ora_t;

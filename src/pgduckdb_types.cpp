@@ -1,6 +1,6 @@
 #include "duckdb.hpp"
 #include "duckdb/common/shared_ptr.hpp"
-#include "duckdb/common/extra_type_info.hpp"
+#include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/types/bit.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -10,6 +10,7 @@
 #include "duckdb/function/cast_rules.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/common/vector/list_vector.hpp"
 
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
@@ -75,28 +76,38 @@ NumericVar FromNumeric(Numeric num);
  */
 static constexpr const char *IVORY_ALIAS_PREFIX = "ivory_";
 
-struct NumericAsDouble : public duckdb::ExtraTypeInfo {
+struct NumericAsDouble : public duckdb::LogicalTypeInfo {
 	// Dummy struct to indicate at conversion that the source is a Numeric
 public:
-	NumericAsDouble() : ExtraTypeInfo(duckdb::ExtraTypeInfoType::INVALID_TYPE_INFO) {
+	// WithAlias() copies generic type info, preserving this marker.
+	NumericAsDouble() : LogicalTypeInfo(duckdb::LogicalTypeInfoType::GENERIC_TYPE_INFO) {
 	}
 
-	duckdb::shared_ptr<ExtraTypeInfo>
+	duckdb::unique_ptr<LogicalTypeInfo>
 	Copy() const override {
-		return duckdb::make_shared_ptr<NumericAsDouble>(*this);
+		return duckdb::make_uniq<NumericAsDouble>(*this);
 	}
 };
 
 /*
- * Tag a base type as the given Oracle type. Constructs the type from its id
- * instead of copying, because SetAlias() mutates the ExtraTypeInfo a copy would
- * still share -- only valid for types whose identity is the id alone.
+ * Tag a base type as the given Oracle type. This is only valid for types
+ * whose identity is fully described by the type id.
  */
 duckdb::LogicalType
 IvoryAliasedType(duckdb::LogicalTypeId id, const char *typname) {
 	duckdb::LogicalType type(id);
-	type.SetAlias(std::string(IVORY_ALIAS_PREFIX) + typname);
-	return type;
+	return type.WithAlias(std::string(IVORY_ALIAS_PREFIX) + typname);
+}
+
+static duckdb::LogicalType
+IvoryRawType(int32 length = -1) {
+	auto type = IvoryAliasedType(duckdb::LogicalTypeId::BLOB, "raw");
+	if (length < 1) {
+		return type;
+	}
+	auto extension_info = duckdb::make_uniq<duckdb::ExtensionTypeInfo>();
+	extension_info->modifiers.emplace_back(duckdb::Value::INTEGER(length));
+	return type.WithExtensionInfo(std::move(extension_info));
 }
 
 /*
@@ -107,12 +118,11 @@ IvoryAliasedType(duckdb::LogicalTypeId id, const char *typname) {
 duckdb::LogicalType
 IvoryNumberDecimalType(uint8_t precision, uint8_t scale) {
 	auto type = duckdb::LogicalType::DECIMAL(precision, scale);
-	type.SetAlias(std::string(IVORY_ALIAS_PREFIX) + "number");
+	type = type.WithAlias(std::string(IVORY_ALIAS_PREFIX) + "number");
 	auto extension_info = duckdb::make_uniq<duckdb::ExtensionTypeInfo>();
 	extension_info->modifiers.emplace_back(duckdb::Value::INTEGER(precision));
 	extension_info->modifiers.emplace_back(duckdb::Value::INTEGER(scale));
-	type.SetExtensionInfo(std::move(extension_info));
-	return type;
+	return type.WithExtensionInfo(std::move(extension_info));
 }
 
 /*
@@ -122,20 +132,19 @@ IvoryNumberDecimalType(uint8_t precision, uint8_t scale) {
  */
 duckdb::LogicalType
 IvoryNumberDoubleType() {
-	auto type = duckdb::LogicalType(duckdb::LogicalTypeId::DOUBLE, duckdb::make_shared_ptr<NumericAsDouble>());
-	type.SetAlias(std::string(IVORY_ALIAS_PREFIX) + "number");
-	return type;
+	auto type = duckdb::LogicalType(duckdb::LogicalTypeId::DOUBLE, duckdb::make_uniq<NumericAsDouble>());
+	return type.WithAlias(std::string(IVORY_ALIAS_PREFIX) + "number");
 }
 
 // FIXME: perhaps we want to just make a generic ExtraTypeInfo that holds the Postgres type OID
-struct IsBpChar : public duckdb::ExtraTypeInfo {
+struct IsBpChar : public duckdb::LogicalTypeInfo {
 public:
-	IsBpChar() : ExtraTypeInfo(duckdb::ExtraTypeInfoType::INVALID_TYPE_INFO) {
+	IsBpChar() : LogicalTypeInfo(duckdb::LogicalTypeInfoType::INVALID_TYPE_INFO) {
 	}
 
-	duckdb::shared_ptr<ExtraTypeInfo>
+	duckdb::unique_ptr<LogicalTypeInfo>
 	Copy() const override {
-		return duckdb::make_shared_ptr<IsBpChar>(*this);
+		return duckdb::make_uniq<IsBpChar>(*this);
 	}
 };
 
@@ -368,7 +377,7 @@ ConvertTimeDatum(const duckdb::Value &value) {
 static Datum
 ConvertTimeTzDatum(const duckdb::Value &value) {
 	duckdb::dtime_tz_t dt_tz = value.GetValue<duckdb::dtime_tz_t>();
-	const int64_t micros = dt_tz.time().micros;
+	const int64_t micros = dt_tz.time().value;
 	const int32_t tz_offset = dt_tz.offset();
 
 	TimeTzADT *result = static_cast<TimeTzADT *>(palloc(sizeof(TimeTzADT)));
@@ -420,8 +429,7 @@ ConvertTimestampDatum(const duckdb::Value &value) {
 
 inline Datum
 ConvertTimestampTzDatum(const duckdb::Value &value) {
-	duckdb::timestamp_tz_t timestamp = value.GetValue<duckdb::timestamp_tz_t>();
-	int64_t rawValue = timestamp.value;
+	int64_t rawValue = value.GetValue<int64_t>();
 
 	// Early Return for +/-Inf
 	if (rawValue == static_cast<int64_t>(duckdb::timestamp_t::ninfinity()))
@@ -429,11 +437,16 @@ ConvertTimestampTzDatum(const duckdb::Value &value) {
 	else if (rawValue == static_cast<int64_t>(duckdb::timestamp_t::infinity()))
 		return TimestampTzGetDatum(DT_NOEND);
 
+	if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ_NS) {
+		// 1 ns = 10^-3 micro-sec
+		rawValue /= 1000;
+	}
+
 	if (!ValidTimestampOrTimestampTz(rawValue))
 		throw duckdb::OutOfRangeException(
 		    "The TimestampTz value should be between min and max value (%s <-> %s)",
-		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_tz_t>(PGDUCKDB_MIN_TIMESTAMP_VALUE)),
-		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_tz_t>(PGDUCKDB_MAX_TIMESTAMP_VALUE)));
+		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MIN_TIMESTAMP_VALUE)),
+		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MAX_TIMESTAMP_VALUE)));
 
 	return TimestampTzGetDatum(rawValue - pgduckdb::PGDUCKDB_DUCK_TIMESTAMP_OFFSET);
 }
@@ -599,7 +612,7 @@ ConvertUUIDDatum(const duckdb::Value &value) {
 
 inline Datum
 ConvertDuckStructDatum(const duckdb::Value &value) {
-	D_ASSERT(value.type().id() == duckdb::LogicalTypeId::STRUCT);
+	D_ASSERT(value.type().id() == duckdb::LogicalTypeId::STRUCT || value.type().id() == duckdb::LogicalTypeId::TUPLE);
 	return ConvertToStringDatum(value);
 }
 
@@ -612,6 +625,12 @@ ConvertUnionDatum(const duckdb::Value &value) {
 static Datum
 ConvertMapDatum(const duckdb::Value &value) {
 	D_ASSERT(value.type().id() == duckdb::LogicalTypeId::MAP);
+	return ConvertToStringDatum(value);
+}
+
+static Datum
+ConvertVariantDatum(const duckdb::Value &value) {
+	D_ASSERT(value.type().id() == duckdb::LogicalTypeId::VARIANT);
 	return ConvertToStringDatum(value);
 }
 
@@ -990,6 +1009,20 @@ public:
 	}
 };
 
+struct VariantArray {
+public:
+	static ArrayType *
+	ConstructArray(Datum *datums, bool *nulls, int ndims, int *dims, int *lower_bound) {
+		return construct_md_array(datums, nulls, ndims, dims, lower_bound, pgduckdb::DuckdbVariantOid(), -1, false,
+		                          'i');
+	}
+
+	static Datum
+	ConvertToPostgres(const duckdb::Value &val) {
+		return ConvertVariantDatum(val);
+	}
+};
+
 static bool
 IsNestedType(const duckdb::LogicalTypeId type_id) {
 	/* TODO: Add more nested type*/
@@ -1023,12 +1056,11 @@ namespace {
 
 static duckdb::LogicalType
 CreateUnsupportedPostgresType(std::string error_message) {
-	duckdb::LogicalType type = duckdb::LogicalType::INVALID;
-	type.SetAlias("UnsupportedPostgresType");
 	auto info = duckdb::make_uniq<duckdb::ExtensionTypeInfo>();
 	info->modifiers.emplace_back(duckdb::Value(error_message));
-	type.SetExtensionInfo(std::move(info));
-	return type;
+	return duckdb::LogicalType(duckdb::LogicalType::INVALID)
+	    .WithAlias("UnsupportedPostgresType")
+	    .WithExtensionInfo(std::move(info));
 }
 
 template <class OP>
@@ -1092,7 +1124,10 @@ public:
 		}
 
 		auto &child_type = GetChildType(value.type());
-		if (child_type.id() == duckdb::LogicalTypeId::LIST) {
+		// A fixed-length ARRAY child is just another dimension of the Postgres
+		// multi-dimensional array, exactly like a LIST child, so recurse for it
+		// too. GetChildren/GetChildType already handle the ARRAY physical type.
+		if (IsNestedType(child_type.id())) {
 			for (auto &child_val : values) {
 				if (child_val.IsNull()) {
 					// Postgres arrays can not contains nulls at the array level
@@ -1339,6 +1374,9 @@ ConvertDuckToPostgresValue(TupleTableSlot *slot, duckdb::Value &value, idx_t col
 		} else if (oid == pgduckdb::DuckdbMapOid()) {
 			slot->tts_values[col] = ConvertMapDatum(value);
 			return true;
+		} else if (oid == pgduckdb::DuckdbVariantOid()) {
+			slot->tts_values[col] = ConvertVariantDatum(value);
+			return true;
 		} else if (oid == pgduckdb::DuckdbStructArrayOid()) {
 			ConvertDuckToPostgresArray<StructArray>(slot, value, col);
 			return true;
@@ -1347,6 +1385,9 @@ ConvertDuckToPostgresValue(TupleTableSlot *slot, duckdb::Value &value, idx_t col
 			return true;
 		} else if (oid == pgduckdb::DuckdbMapArrayOid()) {
 			ConvertDuckToPostgresArray<MapArray>(slot, value, col);
+			return true;
+		} else if (oid == pgduckdb::DuckdbVariantArrayOid()) {
+			ConvertDuckToPostgresArray<VariantArray>(slot, value, col);
 			return true;
 		}
 		// IvorySQL Oracle types: dispatch to existing Datum converters by type family.
@@ -1412,8 +1453,33 @@ numeric_typmod_scale(int32 typmod) {
 	return (((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024;
 }
 
-duckdb::LogicalType
+bool
+TryGetPostgresDecimalProperties(int32_t typmod, uint8_t &precision, uint8_t &scale) {
+	if (typmod < VARHDRSZ) {
+		return false;
+	}
+	auto width = numeric_typmod_precision(typmod);
+	auto fractional_digits = numeric_typmod_scale(typmod);
+	if (width < 1 || width > duckdb::Decimal::MAX_WIDTH_DECIMAL ||
+	    fractional_digits < 0 || fractional_digits > width) {
+		return false;
+	}
+	precision = static_cast<uint8_t>(width);
+	scale = static_cast<uint8_t>(fractional_digits);
+	return true;
+}
+
+static duckdb::LogicalType
 ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
+	// Both Oracle RAW types are domains over bytea. Keep their identity
+	// before the generic domain conversion reduces them to BYTEAOID.
+	if (attribute->atttypid == pgduckdb::IvoryRawOid()) {
+		return IvoryRawType(attribute->atttypmod - VARHDRSZ);
+	}
+	if (attribute->atttypid == pgduckdb::IvoryLongRawOid()) {
+		return IvoryAliasedType(duckdb::LogicalTypeId::BLOB, "long_raw");
+	}
+
 	int32 type_modifier = attribute->atttypmod;
 	Oid typoid = pg::GetBaseTypeAndTypmod(attribute->atttypid, &type_modifier);
 	switch (typoid) {
@@ -1480,7 +1546,7 @@ ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
 		 */
 		if (type_modifier == -1 || precision < 1 || precision > 38 || scale < 0 || scale > 38 || scale > precision) {
 			if (duckdb_convert_unsupported_numeric_to_double) {
-				auto extra_type_info = duckdb::make_shared_ptr<NumericAsDouble>();
+				auto extra_type_info = duckdb::make_uniq<NumericAsDouble>();
 				return duckdb::LogicalType(duckdb::LogicalTypeId::DOUBLE, std::move(extra_type_info));
 			}
 
@@ -1528,12 +1594,16 @@ ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
 			return duckdb::LogicalTypeId::STRUCT;
 		} else if (typoid == pgduckdb::DuckdbMapOid()) {
 			return duckdb::LogicalTypeId::MAP;
+		} else if (typoid == pgduckdb::DuckdbVariantOid()) {
+			return duckdb::LogicalTypeId::VARIANT;
 		} else if (typoid == pgduckdb::DuckdbUnionArrayOid()) {
 			return duckdb::LogicalTypeId::UNION;
 		} else if (typoid == pgduckdb::DuckdbStructArrayOid()) {
 			return duckdb::LogicalTypeId::STRUCT;
 		} else if (typoid == pgduckdb::DuckdbMapArrayOid()) {
 			return duckdb::LogicalTypeId::MAP;
+		} else if (typoid == pgduckdb::DuckdbVariantArrayOid()) {
+			return duckdb::LogicalTypeId::VARIANT;
 		}
 		// IvorySQL Oracle-compatible types (runtime OID matching, silent no-op on standard PG).
 		// OradateOid is a sentinel: all 15 ivory OIDs are initialized atomically.
@@ -1557,13 +1627,11 @@ ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
 			if (typoid == pgduckdb::IvoryDsintervalOid())
 				return make_ivory(duckdb::LogicalTypeId::INTERVAL, "dsinterval");
 			if (typoid == pgduckdb::IvoryNumberOid()) {
-				auto precision = numeric_typmod_precision(type_modifier);
-				auto scale = numeric_typmod_scale(type_modifier);
-				if (type_modifier == -1 || precision < 1 || precision > 38 ||
-				    scale < 0 || scale > 38 || scale > precision) {
+				uint8_t precision, scale;
+				if (!TryGetPostgresDecimalProperties(type_modifier, precision, scale)) {
 					return IvoryNumberDoubleType();
 				}
-				return IvoryNumberDecimalType(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale));
+				return IvoryNumberDecimalType(precision, scale);
 			}
 			if (typoid == pgduckdb::IvoryBinaryFloatOid())
 				return make_ivory(duckdb::LogicalTypeId::FLOAT, "binary_float");
@@ -1577,10 +1645,6 @@ ConvertPostgresToBaseDuckColumnType(Form_pg_attribute &attribute) {
 				return make_ivory(duckdb::LogicalTypeId::VARCHAR, "oracharchar");
 			if (typoid == pgduckdb::IvoryOracharbyteOid())
 				return make_ivory(duckdb::LogicalTypeId::VARCHAR, "oracharbyte");
-			if (typoid == pgduckdb::IvoryRawOid())
-				return make_ivory(duckdb::LogicalTypeId::BLOB, "raw");
-			if (typoid == pgduckdb::IvoryLongRawOid())
-				return make_ivory(duckdb::LogicalTypeId::BLOB, "long_raw");
 			if (typoid == pgduckdb::IvoryXmltypeOid())
 				return make_ivory(duckdb::LogicalTypeId::VARCHAR, "xmltype");
 		}
@@ -1631,7 +1695,7 @@ ConvertPostgresToDuckColumnType(Form_pg_attribute &attribute) {
 	return base_type;
 }
 
-Oid
+static Oid
 GetPostgresArrayDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 	switch (type.id()) {
 	case duckdb::LogicalTypeId::BOOLEAN:
@@ -1654,11 +1718,14 @@ GetPostgresArrayDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		return INT8ARRAYOID;
 	case duckdb::LogicalTypeId::VARCHAR:
 		return type.IsJSONType() ? JSONARRAYOID : TEXTARRAYOID;
+	case duckdb::LogicalTypeId::GEOMETRY:
+		return TEXTARRAYOID;
 	case duckdb::LogicalTypeId::DATE:
 		return DATEARRAYOID;
 	case duckdb::LogicalTypeId::TIMESTAMP:
 		return TIMESTAMPARRAYOID;
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
 		return TIMESTAMPTZARRAYOID;
 	case duckdb::LogicalTypeId::INTERVAL:
 		return INTERVALARRAYOID;
@@ -1680,12 +1747,21 @@ GetPostgresArrayDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		return BYTEAARRAYOID;
 	case duckdb::LogicalTypeId::BIGNUM:
 		return NUMERICARRAYOID;
+	case duckdb::LogicalTypeId::SQLNULL:
+		return INT4ARRAYOID;
 	case duckdb::LogicalTypeId::STRUCT:
+	case duckdb::LogicalTypeId::TUPLE:
 		return pgduckdb::DuckdbStructArrayOid();
 	case duckdb::LogicalTypeId::UNION:
 		return pgduckdb::DuckdbUnionArrayOid();
 	case duckdb::LogicalTypeId::MAP:
 		return pgduckdb::DuckdbMapArrayOid();
+	case duckdb::LogicalTypeId::VARIANT:
+		// duckdb.variant only exists after ALTER EXTENSION pg_duckdb UPDATE
+		if (pgduckdb::DuckdbVariantArrayOid() != InvalidOid) {
+			return pgduckdb::DuckdbVariantArrayOid();
+		}
+		[[fallthrough]];
 	default: {
 		if (throw_error) {
 			throw duckdb::NotImplementedException("Unsupported DuckDB `LIST` subtype: " + type.ToString());
@@ -1776,9 +1852,7 @@ StripIvoryAlias(const duckdb::LogicalType &type) {
 	if (type.GetAlias().rfind("ivory_", 0) != 0) {
 		return type;
 	}
-	auto stripped = type;
-	stripped.SetAlias("");
-	return stripped;
+	return type.WithAlias("");
 }
 
 /*
@@ -1810,25 +1884,41 @@ IvoryAliasCastBind(duckdb::BindCastInput &input, const duckdb::LogicalType &sour
  * Rebuild an ivory_number type from the modifiers found in its SQL text:
  * "ivory_number(p,s)" -> the DECIMAL form, bare "ivory_number" -> the DOUBLE
  * form. Needed because DuckDB resolves a type name back to a type through the
- * catalog, and NUMBER is the only Oracle type here whose mapping depends on
- * its typmod.
+ * catalog.
  */
 static duckdb::LogicalType
-IvoryNumberBind(const duckdb::BindLogicalTypeInput &input) {
+IvoryNumberBind(duckdb::BindLogicalTypeInput &input) {
 	if (input.modifiers.size() != 2) {
 		return IvoryNumberDoubleType();
 	}
 	for (auto &modifier : input.modifiers) {
-		if (modifier.IsNull() || !modifier.type().IsIntegral()) {
+		if (!modifier.IsNotNull() || !modifier.GetType().IsIntegral()) {
 			return IvoryNumberDoubleType();
 		}
 	}
-	auto precision = input.modifiers[0].GetValue<int32_t>();
-	auto scale = input.modifiers[1].GetValue<int32_t>();
+	auto precision = input.modifiers[0].GetValue().GetValue<int32_t>();
+	auto scale = input.modifiers[1].GetValue().GetValue<int32_t>();
 	if (precision < 1 || precision > duckdb::Decimal::MAX_WIDTH_DECIMAL || scale < 0 || scale > precision) {
 		return IvoryNumberDoubleType();
 	}
 	return IvoryNumberDecimalType(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale));
+}
+
+static duckdb::LogicalType
+IvoryRawBind(duckdb::BindLogicalTypeInput &input) {
+	if (input.modifiers.empty()) {
+		return IvoryRawType();
+	}
+	if (input.modifiers.size() == 1 && input.modifiers[0].GetType().IsIntegral()) {
+		auto length = input.modifiers[0].GetValue().DefaultTryCastAs(duckdb::LogicalType::INTEGER);
+		if (length && !length->IsNull()) {
+			auto n = length->GetValue<int32_t>();
+			if (n > 0 && n <= PG_INT32_MAX - VARHDRSZ) {
+				return IvoryRawType(n);
+			}
+		}
+	}
+	throw duckdb::BinderException("ivory_raw expects a positive length");
 }
 
 /*
@@ -1863,7 +1953,6 @@ RegisterIvoryTypes(duckdb::DatabaseInstance &db) {
 	    {"oracharchar", duckdb::LogicalTypeId::VARCHAR},
 	    {"oracharbyte", duckdb::LogicalTypeId::VARCHAR},
 	    {"xmltype", duckdb::LogicalTypeId::VARCHAR},
-	    {"raw", duckdb::LogicalTypeId::BLOB},
 	    {"long_raw", duckdb::LogicalTypeId::BLOB},
 	};
 
@@ -1876,6 +1965,7 @@ RegisterIvoryTypes(duckdb::DatabaseInstance &db) {
 	// turns those back into the matching DECIMAL (or the DOUBLE form when the
 	// column has no typmod).
 	loader.RegisterType(std::string(IVORY_ALIAS_PREFIX) + "number", IvoryNumberDoubleType(), IvoryNumberBind);
+	loader.RegisterType(std::string(IVORY_ALIAS_PREFIX) + "raw", IvoryRawType(), IvoryRawBind);
 }
 
 void
@@ -1929,9 +2019,7 @@ RegisterIvoryAliasCasts(duckdb::DBConfig &config) {
 
 	/*
 	 * For types whose identity is fully described by their LogicalTypeId (no
-	 * width/scale or aux info). The aliased form is constructed from the id
-	 * rather than copied from `base`, because SetAlias() mutates the shared
-	 * ExtraTypeInfo a copy would still point at -- see the DECIMAL loop below.
+	 * width/scale or aux info).
 	 */
 	auto register_simple = [&](duckdb::LogicalTypeId id, const char *typname) {
 		register_pair(IvoryAliasedType(id, typname), duckdb::LogicalType(id));
@@ -1963,12 +2051,6 @@ RegisterIvoryAliasCasts(duckdb::DBConfig &config) {
 	for (uint8_t precision = 1; precision <= duckdb::Decimal::MAX_WIDTH_DECIMAL; precision++) {
 		for (uint8_t scale = 0; scale <= precision; scale++) {
 			auto base = duckdb::LogicalType::DECIMAL(precision, scale);
-			// Construct the aliased form separately instead of copying `base`:
-			// LogicalType::SetAlias() mutates the ExtraTypeInfo in place, and a
-			// copied LogicalType shares that object, so aliasing a copy would
-			// also alias `base` -- leaving no un-aliased type to derive the
-			// implicit cast costs from (they would all come out as -1, since
-			// DuckDB refuses implicit casts between differing aliases).
 			auto aliased = IvoryNumberDecimalType(precision, scale);
 			register_pair(aliased, base);
 			// Wildcard bare-DECIMAL target key: covers casts to any other DECIMAL
@@ -2014,6 +2096,8 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		}
 		return type.IsJSONType() ? JSONOID : TEXTOID;
 	}
+	case duckdb::LogicalTypeId::GEOMETRY:
+		return TEXTOID;
 	case duckdb::LogicalTypeId::DATE:
 		return DATEOID;
 	case duckdb::LogicalTypeId::TIMESTAMP:
@@ -2028,7 +2112,8 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		}
 		return TIMESTAMPOID;
 	}
-	case duckdb::LogicalTypeId::TIMESTAMP_TZ: {
+	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS: {
 		auto ivory_name = GetIvoryTypeName(type);
 		if (!ivory_name.empty()) {
 			auto oid = IvoryOidByTypname(ivory_name);
@@ -2084,6 +2169,7 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 	case duckdb::LogicalTypeId::BIGNUM:
 		return NUMERICOID;
 	case duckdb::LogicalTypeId::STRUCT:
+	case duckdb::LogicalTypeId::TUPLE:
 		return pgduckdb::DuckdbStructOid();
 	case duckdb::LogicalTypeId::LIST:
 	case duckdb::LogicalTypeId::ARRAY: {
@@ -2109,6 +2195,14 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		return pgduckdb::DuckdbMapOid();
 	case duckdb::LogicalTypeId::ENUM:
 		return VARCHAROID;
+	case duckdb::LogicalTypeId::SQLNULL:
+		return INT4OID;
+	case duckdb::LogicalTypeId::VARIANT:
+		// duckdb.variant only exists after ALTER EXTENSION pg_duckdb UPDATE
+		if (pgduckdb::DuckdbVariantOid() != InvalidOid) {
+			return pgduckdb::DuckdbVariantOid();
+		}
+		[[fallthrough]];
 	default: {
 		if (throw_error) {
 			throw duckdb::NotImplementedException("Could not convert DuckDB type: " + type.ToString() +
@@ -2124,6 +2218,13 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 int32
 GetPostgresDuckDBTypemod(const duckdb::LogicalType &type) {
 	switch (type.id()) {
+	case duckdb::LogicalTypeId::BLOB: {
+		auto info = type.GetExtensionInfo();
+		if (GetIvoryTypeName(type) == "raw" && info && !info->modifiers.empty()) {
+			return info->modifiers.front().value.GetValue<int32_t>() + VARHDRSZ;
+		}
+		return -1;
+	}
 	case duckdb::LogicalTypeId::DECIMAL: {
 		uint8_t width, scale;
 		type.GetDecimalProperties(width, scale);
@@ -2137,18 +2238,29 @@ GetPostgresDuckDBTypemod(const duckdb::LogicalType &type) {
 template <class T>
 static void
 Append(duckdb::Vector &result, T value, idx_t offset) {
-	auto data = duckdb::FlatVector::GetData<T>(result);
+	auto data = duckdb::FlatVector::GetDataMutable<T>(result);
 	data[offset] = value;
 }
 
 static void
 AppendString(duckdb::Vector &result, Datum value, idx_t offset, bool is_bpchar) {
-	const char *text = VARDATA_ANY(value);
+	void *ptr = DatumGetPointer(value);
+	const char *text = VARDATA_ANY(ptr);
 	/* Remove the padding of a BPCHAR type. DuckDB expects unpadded value. */
-	auto len = is_bpchar ? bpchartruelen(VARDATA_ANY(value), VARSIZE_ANY_EXHDR(value)) : VARSIZE_ANY_EXHDR(value);
+	auto len = is_bpchar ? bpchartruelen(VARDATA_ANY(ptr), VARSIZE_ANY_EXHDR(ptr)) : VARSIZE_ANY_EXHDR(ptr);
+	/*
+	 * Postgres validates the encoding of text input, but C functions can still
+	 * create invalid text. DuckDB requires its strings to be valid UTF-8, and
+	 * its string functions can fail fatally on invalid ones, after which the
+	 * DuckDB instance can't be used anymore (#1028).
+	 */
+	if (!duckdb::Value::StringIsValid(text, len)) {
+		throw duckdb::InvalidInputException("(PGDuckDB/AppendString) Invalid byte sequence for encoding \"UTF8\" in "
+		                                    "a text value read from Postgres");
+	}
 	duckdb::string_t str(text, len);
 
-	auto data = duckdb::FlatVector::GetData<duckdb::string_t>(result);
+	auto data = duckdb::FlatVector::GetDataMutable<duckdb::string_t>(result);
 	data[offset] = duckdb::StringVector::AddString(result, str);
 }
 
@@ -2157,7 +2269,7 @@ AppendJsonb(duckdb::Vector &result, Datum value, idx_t offset) {
 	auto jsonb = DatumGetJsonbP(value);
 	StringInfo str = PostgresFunctionGuard(makeStringInfo);
 	auto json_str = PostgresFunctionGuard(JsonbToCString, str, &jsonb->root, VARSIZE(jsonb));
-	auto data = duckdb::FlatVector::GetData<duckdb::string_t>(result);
+	auto data = duckdb::FlatVector::GetDataMutable<duckdb::string_t>(result);
 	data[offset] = duckdb::StringVector::AddString(result, json_str, str->len);
 }
 
@@ -2219,8 +2331,8 @@ AppendTimestampTz(duckdb::Vector &result, Datum value, idx_t offset) {
 	if (!ValidTimestampOrTimestampTz(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET))
 		throw duckdb::OutOfRangeException(
 		    "The TimestampTz value should be between min and max value (%s <-> %s)",
-		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_tz_t>(PGDUCKDB_MIN_TIMESTAMP_VALUE)),
-		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_tz_t>(PGDUCKDB_MAX_TIMESTAMP_VALUE)));
+		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MIN_TIMESTAMP_VALUE)),
+		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MAX_TIMESTAMP_VALUE)));
 
 	Append<duckdb::timestamp_tz_t>(result, duckdb::timestamp_tz_t(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET), offset);
 }
@@ -2288,6 +2400,46 @@ ConvertDecimal(const NumericVar &numeric) {
 }
 
 /*
+ * Parameters don't have a typmod, so a NUMERIC parameter is converted to a
+ * DECIMAL with the precision and scale of the value itself, which is exact.
+ * Values that don't fit in a DuckDB DECIMAL are handled like NUMERIC columns
+ * that cannot be converted to a DECIMAL.
+ */
+static duckdb::Value
+ConvertNumericParameter(Datum value) {
+	Numeric numeric = DatumGetNumeric(value);
+	if (!NUMERIC_IS_SPECIAL(numeric)) {
+		auto numeric_var = FromNumeric(numeric);
+		int integral_digits = 0;
+		if (numeric_var.ndigits > 0 && numeric_var.weight >= 0) {
+			integral_digits = numeric_var.weight * DEC_DIGITS;
+			for (NumericDigit digit = numeric_var.digits[0]; digit > 0; digit /= 10) {
+				integral_digits++;
+			}
+		}
+
+		int scale = numeric_var.dscale;
+		int width = std::max(integral_digits + scale, 1);
+		if (width <= duckdb::Decimal::MAX_WIDTH_INT64) {
+			return duckdb::Value::DECIMAL(ConvertDecimal<int64_t>(numeric_var), width, scale);
+		}
+		if (width <= duckdb::Decimal::MAX_WIDTH_INT128) {
+			return duckdb::Value::DECIMAL(ConvertDecimal<hugeint_t, DecimalConversionHugeint>(numeric_var), width,
+			                              scale);
+		}
+	}
+
+	if (!duckdb_convert_unsupported_numeric_to_double) {
+		elog(ERROR,
+		     "DuckDB only supports NUMERIC parameters with up to 38 digits that are not NaN or Infinity. You can "
+		     "choose to convert these NUMERICs to a DOUBLE by using 'SET "
+		     "duckdb.convert_unsupported_numeric_to_double = true'");
+	}
+
+	return duckdb::Value::DOUBLE(DatumGetFloat8(DirectFunctionCall1(numeric_float8, value)));
+}
+
+/*
  * Convert a Postgres Datum to a DuckDB Value. This is meant to be used to
  * covert query parameters in a prepared statement to its DuckDB equivalent.
  * Passing it a Datum that is stored on disk results in undefined behavior,
@@ -2333,6 +2485,8 @@ ConvertPostgresParameterToDuckValue(Datum value, Oid postgres_type) {
 		return duckdb::Value::FLOAT(DatumGetFloat4(value));
 	case FLOAT8OID:
 		return duckdb::Value::DOUBLE(DatumGetFloat8(value));
+	case NUMERICOID:
+		return ConvertNumericParameter(value);
 	case UUIDOID:
 		return duckdb::Value::UUID(DatumGetUUID(value));
 	default:
@@ -2407,8 +2561,7 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 		Append<float>(result, DatumGetFloat4(value), offset);
 		break;
 	case duckdb::LogicalTypeId::DOUBLE: {
-		auto aux_info = type.GetAuxInfoShrPtr();
-		if (aux_info && dynamic_cast<NumericAsDouble *>(aux_info.get())) {
+		if (dynamic_cast<const NumericAsDouble *>(&type.GetTypeInfo())) {
 			// This NUMERIC could not be converted to a DECIMAL, convert it as DOUBLE instead
 			auto numeric = DatumGetNumeric(value);
 			auto numeric_var = FromNumeric(numeric);
@@ -2451,10 +2604,11 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 		break;
 	}
 	case duckdb::LogicalTypeId::BLOB: {
-		const char *bytea_data = VARDATA_ANY(value);
-		size_t bytea_length = VARSIZE_ANY_EXHDR(value);
+		void *ptr = DatumGetPointer(value);
+		const char *bytea_data = VARDATA_ANY(ptr);
+		size_t bytea_length = VARSIZE_ANY_EXHDR(ptr);
 		const duckdb::string_t s(bytea_data, bytea_length);
-		auto data = duckdb::FlatVector::GetData<duckdb::string_t>(result);
+		auto data = duckdb::FlatVector::GetDataMutable<duckdb::string_t>(result);
 		data[offset] = duckdb::StringVector::AddStringOrBlob(result, s);
 		break;
 	}
@@ -2492,7 +2646,7 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 				    "amount of dimensions specified by the schema");
 			}
 			auto child_offset = duckdb::ListVector::GetListSize(*vec);
-			auto list_data = duckdb::FlatVector::GetData<duckdb::list_entry_t>(*vec);
+			auto list_data = duckdb::FlatVector::GetDataMutable<duckdb::list_entry_t>(*vec);
 			for (int entry = 0; entry < previous_dimension; entry++) {
 				list_data[write_offset + entry] = duckdb::list_entry_t(
 				    // All lists in a postgres row are enforced to have the same dimension
@@ -2503,15 +2657,15 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 			duckdb::ListVector::Reserve(*vec, new_child_size);
 			duckdb::ListVector::SetListSize(*vec, new_child_size);
 			write_offset = child_offset;
-			auto &child = duckdb::ListVector::GetEntry(*vec);
+			auto &child = duckdb::ListVector::GetChildMutable(*vec);
 			vec = &child;
 		}
 		if (ndims == 0) {
 			D_ASSERT(nelems == 0);
 			auto child_offset = duckdb::ListVector::GetListSize(*vec);
-			auto list_data = duckdb::FlatVector::GetData<duckdb::list_entry_t>(*vec);
+			auto list_data = duckdb::FlatVector::GetDataMutable<duckdb::list_entry_t>(*vec);
 			list_data[write_offset] = duckdb::list_entry_t(child_offset, 0);
-			vec = &duckdb::ListVector::GetEntry(*vec);
+			vec = &duckdb::ListVector::GetChildMutable(*vec);
 		} else if (vec->GetType().id() == duckdb::LogicalTypeId::LIST) {
 			throw duckdb::InvalidInputException(
 			    "Dimensionality of the schema and the data does not match, data contains fewer dimensions than the "
@@ -2521,7 +2675,7 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 		for (int i = 0; i < nelems; i++) {
 			idx_t dest_idx = write_offset + i;
 			if (nulls[i]) {
-				auto &array_mask = duckdb::FlatVector::Validity(*vec);
+				auto &array_mask = duckdb::FlatVector::ValidityMutable(*vec);
 				array_mask.SetInvalid(dest_idx);
 				continue;
 			}
@@ -2550,7 +2704,7 @@ InsertTupleIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_loc
 	for (int duckdb_output_index = 0; duckdb_output_index < slot->tts_tupleDescriptor->natts; duckdb_output_index++) {
 		auto &result = output.data[duckdb_output_index];
 		if (slot->tts_isnull[duckdb_output_index]) {
-			auto &array_mask = duckdb::FlatVector::Validity(result);
+			auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
 			array_mask.SetInvalid(scan_local_state.output_vector_size);
 		} else {
 			auto attr = TupleDescAttr(slot->tts_tupleDescriptor, duckdb_output_index);
@@ -2620,7 +2774,7 @@ InsertTuplesIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_lo
 
 		for (int row = 0; row < num_slots; row++) {
 			if (slots[row]->tts_isnull[duckdb_output_index]) {
-				auto &array_mask = duckdb::FlatVector::Validity(result);
+				auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
 				array_mask.SetInvalid(scan_local_state.output_vector_size + row);
 			} else {
 				if (attr->attlen == -1) {

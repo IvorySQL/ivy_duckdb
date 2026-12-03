@@ -10638,12 +10638,12 @@ get_coercion_expr(Node *arg, deparse_context *context,
 	/*
 	 * Never emit resulttype(arg) functional notation. A pg_proc entry could
 	 * take precedence, and a resulttype in pg_temp would require schema
-	 * qualification that format_type_with_typemod() would usually omit. We've
+	 * qualification that a type formatter would usually omit. We've
 	 * standardized on arg::resulttype, but CAST(arg AS resulttype) notation
 	 * would work fine.
 	 */
 	appendStringInfo(buf, "::%s",
-					 format_type_with_typemod(resulttype, resulttypmod));
+					 pgduckdb_format_type(resulttype, resulttypmod));
 }
 
 /* ----------
@@ -10665,8 +10665,6 @@ static void
 get_const_expr(Const *constval, deparse_context *context, int showtype)
 {
 	StringInfo	buf = context->buf;
-	Oid			typoutput;
-	bool		typIsVarlena;
 	char	   *extval;
 	bool		needlabel = false;
 
@@ -10682,17 +10680,14 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 		if (showtype >= 0)
 		{
 			appendStringInfo(buf, "::%s",
-							 format_type_with_typemod(constval->consttype,
+							 pgduckdb_format_type(constval->consttype,
 													  constval->consttypmod));
 			get_const_collation(constval, context);
 		}
 		return;
 	}
 
-	getTypeOutputInfo(constval->consttype,
-					  &typoutput, &typIsVarlena);
-
-	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
+	extval = pgduckdb_const_output(constval);
 
 	switch (constval->consttype)
 	{
@@ -10784,7 +10779,7 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 	}
 	if (needlabel || showtype > 0)
 		appendStringInfo(buf, "::%s",
-						 format_type_with_typemod(constval->consttype,
+						 pgduckdb_format_type(constval->consttype,
 												  constval->consttypmod));
 
 	get_const_collation(constval, context);

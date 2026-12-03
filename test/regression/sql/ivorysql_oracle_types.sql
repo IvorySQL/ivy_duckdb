@@ -13,9 +13,8 @@
 -- ivorysql_ora, pg_duckdb. pg_regress --temp-instance cannot be used: its initdb
 -- produces a native-PG-mode cluster.
 --
--- Target version: IvorySQL V1 (1.22 / pg14). Section 0 prints the Oracle types
--- this instance provides, so a version switch diffs at the top instead of
--- scattering baffling failures through the rest of the run.
+-- Section 0 records the Oracle types provided by the target server.
+-- The regression runner selects an expected output by IvorySQL major version.
 --
 --
 -- CHARACTERIZATION SUITE: expected/ records current actual behaviour, including
@@ -155,7 +154,7 @@ $fn$;
 
 CREATE TABLE mc_q (seq int, label text, q text);
 INSERT INTO mc_q VALUES
- ( 1, 'value/all-but-bare',   $$SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int, c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw FROM ora_t WHERE id = 7$$),
+ ( 1, 'value/all-types',   $$SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int, c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw FROM ora_t WHERE id = 7$$),
 
  (10, 'filter/oradate',         $$SELECT count(*) FROM ora_t WHERE c_date  >= DATE '2024-06-01'$$),
  (11, 'filter/oratimestamp',    $$SELECT count(*) FROM ora_t WHERE c_ts    >= TIMESTAMP '2024-06-01 00:00:00'$$),
@@ -225,24 +224,10 @@ GROUP BY engine ORDER BY engine;
 
 SET duckdb.force_execution = true;
 
--- value/all-but-bare
+-- value/all-types
 --
--- KNOWN CRASH - c_num_bare deliberately excluded:
--- projecting a typmod-less number through DuckDB segfaults the backend:
---
---     SET duckdb.force_execution = true;
---     SELECT c_num_bare FROM ora_t;      -- signal 11
---
--- The trigger is exactly the type_modifier == -1 branch of
--- pgduckdb_types.cpp: it returns DOUBLE + NumericAsDouble
--- (ExtraTypeInfoType::INVALID_TYPE_INFO) and then SetAlias("ivory:number").
--- The DECIMAL branches (number(10,2)/number(38,2)/number(10)) are all fine.
--- Filters and arithmetic do not crash - they fall back to Postgres at bind
--- time due to the alias mismatch, so DuckDB never reads the column.
---
--- The crash takes down the whole cluster and the suite cannot continue in the
--- same run, so the column is excluded here; its filter/arithmetic checks remain
-SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int,
+-- Exercise projection of NUMBER without a precision alongside the other types.
+SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int,
        c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw
 FROM ora_t WHERE id = 7;
 
@@ -252,6 +237,11 @@ SELECT count(*) FROM ora_t WHERE c_date  >= DATE '2024-06-01';
 SELECT count(*) FROM ora_t WHERE c_ts    >= TIMESTAMP '2024-06-01 00:00:00';
 -- filter/oratimestamptz
 SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-06-01 00:00:00 +00:00';
+-- The same instant must give the same result with either sign or a custom NLS format.
+SET nls_timestamp_tz_format = 'DD-MON-YYYY HH24:MI:SS.FF6 TZH:TZM';
+SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-06-01 05:30:00 +05:30';
+SELECT count(*) FROM ora_t WHERE c_tstz  >= TIMESTAMP '2024-05-31 17:00:00 -07:00';
+RESET nls_timestamp_tz_format;
 -- filter/oratimestampltz
 SELECT count(*) FROM ora_t WHERE c_tsltz >= TIMESTAMP '2024-06-01 00:00:00';
 -- filter/yminterval
@@ -344,6 +334,16 @@ SELECT count(*) FROM ora_t a JOIN ora_t b ON a.id = b.id WHERE a.c_num > 3000;
 -- agg/date_trunc
 SELECT count(*) FROM (SELECT date_trunc('month', c_ts) m, count(*) FROM ora_t GROUP BY 1) s;
 
+-- PostgreSQL's built-in cast targets can be schema-qualified in IvorySQL.
+SET duckdb.force_execution = false;
+SELECT mc_engine($$SELECT c_num::pg_catalog.numeric(12,5), c_ts::pg_catalog.timestamp
+                   FROM ora_t WHERE id = 7$$) AS engine;
+SET duckdb.force_execution = true;
+SELECT c_num::pg_catalog.numeric(12,5) AS fixed_numeric,
+       c_ts::pg_catalog.timestamp AS pg_timestamp,
+       '::pg_catalog.timestamp'::text AS literal_text
+FROM ora_t WHERE id = 7;
+
 -- ---------------------------------------------------------------------------
 -- 8. Round-trip type restoration
 --    CTAS runs on the accelerated path; the landed table's column types must
@@ -351,9 +351,8 @@ SELECT count(*) FROM (SELECT date_trunc('month', c_ts) m, count(*) FROM ora_t GR
 --    direction: GetPostgresDuckDBType restoring oradate/number via ivory aliases.
 -- ---------------------------------------------------------------------------
 
--- c_num_bare excluded here too (see the crash note above)
 CREATE TABLE ora_rt AS
-SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_int,
+SELECT id, c_date, c_ts, c_tstz, c_tsltz, c_ymint, c_dsint, c_num, c_num_bare, c_num_int,
        c_bfloat, c_bdouble, c_vc_char, c_vc_byte, c_ch_char, c_ch_byte, c_raw, c_longraw
 FROM ora_t;
 
@@ -374,10 +373,33 @@ ORDER BY a.attnum;
 SELECT (SELECT count(*) FROM ora_rt) AS ctas_rows,
        (SELECT count(*) FROM ora_t)  AS src_rows;
 
+-- A full sort round-trips the DuckDB type name through SQL. Verify that it
+-- keeps each RAW length, and that ordinary bytea remains bytea.
+CREATE TABLE ora_binary (id integer, r raw(16), r_short raw(3), lr long raw, b bytea);
+INSERT INTO ora_binary VALUES
+    (1, hextoraw('00ff27'), hextoraw('00ff27'), hextoraw('005cff'), decode('005cff', 'hex')),
+    (2, NULL, NULL, NULL, NULL);
+SELECT mc_engine('SELECT r, r_short, lr, b FROM ora_binary ORDER BY r') AS engine;
+SET duckdb.force_execution = true;
+CREATE TABLE ora_binary_rt AS SELECT * FROM ora_binary ORDER BY r;
+SET duckdb.force_execution = false;
+SELECT a.attname, a.atttypid = s.atttypid AS same_type, a.atttypmod = s.atttypmod AS same_length,
+       a.atttypmod AS typmod
+FROM pg_attribute a
+JOIN pg_attribute s ON s.attrelid = 'ora_binary'::regclass AND s.attnum = a.attnum
+WHERE a.attrelid = 'ora_binary_rt'::regclass AND a.attnum > 0
+ORDER BY a.attnum;
+SELECT id, coalesce(encode(r::bytea, 'hex'), '<null>') AS r,
+       coalesce(encode(r_short::bytea, 'hex'), '<null>') AS r_short,
+       coalesce(encode(lr::bytea, 'hex'), '<null>') AS lr,
+       coalesce(encode(b, 'hex'), '<null>') AS b
+FROM ora_binary_rt ORDER BY id;
+
 -- ---------------------------------------------------------------------------
 -- Cleanup
 -- ---------------------------------------------------------------------------
 
+DROP TABLE ora_binary_rt, ora_binary;
 DROP TABLE ora_rt;
 DROP TABLE mc_q;
 DROP TABLE ora_t;
